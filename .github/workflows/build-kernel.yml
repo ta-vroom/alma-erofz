@@ -1,0 +1,200 @@
+name: Build AlmaLinux 10 EROFS-ZSTD Kernel
+
+on:
+  schedule:
+    - cron: "0 6 * * *"
+  workflow_dispatch:
+    inputs:
+      force:
+        description: "Rebuild even if kernel-<evr> release already exists"
+        required: false
+        type: boolean
+        default: false
+      skip_copr:
+        description: "Build SRPM and upload artifact only (skip Copr and GitHub Release)"
+        required: false
+        type: boolean
+        default: false
+      wait_for_copr:
+        description: "Wait for Copr build to finish before creating the GitHub Release"
+        required: false
+        type: boolean
+        default: false
+
+concurrency:
+  group: build-kernel
+  cancel-in-progress: false
+
+permissions:
+  contents: write
+
+jobs:
+  check:
+    name: Check upstream AlmaLinux 10 kernel
+    runs-on: ubuntu-latest
+    outputs:
+      evr: ${{ steps.upstream.outputs.evr }}
+      tag: ${{ steps.upstream.outputs.tag }}
+      needs_build: ${{ steps.release.outputs.needs_build }}
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Query latest AlmaLinux 10 kernel EVR
+        id: upstream
+        run: |
+          set -euo pipefail
+          evr="$(docker run --rm -v "${PWD}:/work" -w /work almalinux:10 ./scripts/check-upstream.sh)"
+          tag="kernel-${evr}"
+          echo "Latest upstream kernel EVR: ${evr} (tag: ${tag})"
+          echo "evr=${evr}" >> "${GITHUB_OUTPUT}"
+          echo "tag=${tag}" >> "${GITHUB_OUTPUT}"
+
+      - name: Check if GitHub Release already exists
+        id: release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ steps.upstream.outputs.tag }}
+          FORCE: ${{ inputs.force || false }}
+        run: |
+          set -euo pipefail
+          if gh release view "${TAG}" >/dev/null 2>&1; then
+            echo "Release '${TAG}' already exists."
+            if [[ "${FORCE}" == "true" ]]; then
+              echo "force=true requested; proceeding with rebuild."
+              echo "needs_build=true" >> "${GITHUB_OUTPUT}"
+            else
+              echo "Skipping build."
+              echo "needs_build=false" >> "${GITHUB_OUTPUT}"
+            fi
+          else
+            echo "Release '${TAG}' does not exist yet; proceeding with build."
+            echo "needs_build=true" >> "${GITHUB_OUTPUT}"
+          fi
+
+  build:
+    name: Build patched SRPM and trigger Copr
+    needs: check
+    if: needs.check.outputs.needs_build == 'true'
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Build patched SRPM in almalinux:10 container
+        env:
+          EVR: ${{ needs.check.outputs.evr }}
+        run: |
+          set -euo pipefail
+          docker run --rm \
+            -v "${PWD}:/work" \
+            -w /work \
+            almalinux:10 \
+            ./scripts/build-srpm.sh --evr "${EVR}" --out-dir /work/out
+
+      - name: Locate built SRPM
+        run: |
+          set -euo pipefail
+          shopt -s nullglob
+          srpms=(out/*.src.rpm)
+          if [[ "${#srpms[@]}" -ne 1 ]]; then
+            echo "error: expected 1 .src.rpm in out/, found ${#srpms[@]}" >&2
+            exit 1
+          fi
+          srpm_path="${srpms[0]}"
+          srpm_name="$(basename "${srpm_path}")"
+          echo "SRPM_PATH=${srpm_path}" >> "${GITHUB_ENV}"
+          echo "SRPM_NAME=${srpm_name}" >> "${GITHUB_ENV}"
+          echo "Found SRPM: ${srpm_path}"
+
+      - name: Upload patched SRPM artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: ${{ env.SRPM_NAME }}
+          path: out/*.src.rpm
+          retention-days: 7
+          if-no-files-found: error
+
+      - name: Submit SRPM to Copr
+        if: ${{ !inputs.skip_copr }}
+        env:
+          COPR_CONFIG_SECRET: ${{ secrets.COPR_CONFIG }}
+          COPR_PROJECT: ${{ vars.COPR_PROJECT || 'alma-erofz' }}
+          COPR_CHROOTS: ${{ vars.COPR_CHROOTS }}
+          WAIT_FOR_COPR: ${{ inputs.wait_for_copr || false }}
+        run: |
+          set -euo pipefail
+          if [[ -z "${COPR_CONFIG_SECRET}" ]]; then
+            echo "error: repository secret COPR_CONFIG is not set." >&2
+            echo "Add your ~/.config/copr contents from https://copr.fedorainfracloud.org/api/ as the COPR_CONFIG Actions secret." >&2
+            exit 1
+          fi
+
+          python3 -m pip install --user --quiet copr-cli
+          echo "${HOME}/.local/bin" >> "${GITHUB_PATH}"
+          export PATH="${HOME}/.local/bin:${PATH}"
+
+          mkdir -p "${HOME}/.config"
+          printf '%s\n' "${COPR_CONFIG_SECRET}" > "${HOME}/.config/copr"
+          chmod 600 "${HOME}/.config/copr"
+
+          args=()
+          if [[ "${WAIT_FOR_COPR}" != "true" ]]; then
+            args+=(--nowait)
+          fi
+
+          if [[ -n "${COPR_CHROOTS}" ]]; then
+            IFS=', ' read -r -a chroot_list <<< "${COPR_CHROOTS}"
+            for chroot in "${chroot_list[@]}"; do
+              if [[ -n "${chroot}" ]]; then
+                args+=(-r "${chroot}")
+              fi
+            done
+          fi
+
+          log_file="$(mktemp)"
+          trap 'rm -f "${log_file}"' EXIT
+
+          echo "Submitting ${SRPM_PATH} to Copr project '${COPR_PROJECT}'..."
+          copr-cli build "${args[@]}" "${COPR_PROJECT}" "${SRPM_PATH}" | tee "${log_file}"
+
+          copr_url="$(grep -oE 'https://copr\.fedorainfracloud\.org/coprs/[^[:space:]]+' "${log_file}" | head -n 1 || true)"
+          if [[ -n "${copr_url}" ]]; then
+            echo "COPR_BUILD_URL=${copr_url}" >> "${GITHUB_ENV}"
+          fi
+
+      - name: Create or update GitHub Release
+        if: ${{ !inputs.skip_copr }}
+        env:
+          GH_TOKEN: ${{ github.token }}
+          EVR: ${{ needs.check.outputs.evr }}
+          TAG: ${{ needs.check.outputs.tag }}
+        run: |
+          set -euo pipefail
+          copr_line="N/A"
+          if [[ -n "${COPR_BUILD_URL:-}" ]]; then
+            copr_line="${COPR_BUILD_URL}"
+          fi
+
+          notes_file="$(mktemp)"
+          trap 'rm -f "${notes_file}"' EXIT
+          cat > "${notes_file}" <<EOF
+          Patched AlmaLinux 10 kernel SRPM with EROFS ZSTD compression enabled (\`CONFIG_EROFS_FS_ZIP_ZSTD=y\`).
+
+          - **Upstream EVR:** \`${EVR}\`
+          - **SRPM:** \`${SRPM_NAME}\`
+          - **Build ID:** \`.erofz\`
+          - **Config:** \`CONFIG_EROFS_FS_ZIP_ZSTD=y\` (and \`CONFIG_EROFS_FS_ZIP=y\`)
+          - **Copr build:** ${copr_line}
+          EOF
+
+          if gh release view "${TAG}" >/dev/null 2>&1; then
+            gh release upload "${TAG}" "${SRPM_PATH}" --clobber
+            gh release edit "${TAG}" --notes-file "${notes_file}"
+          else
+            gh release create "${TAG}" "${SRPM_PATH}" \
+              --title "AlmaLinux 10 Kernel ${EVR} (.erofz)" \
+              --notes-file "${notes_file}"
+          fi

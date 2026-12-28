@@ -68,7 +68,7 @@ fi
 
 echo "==> Installing minimal SRPM build tools..."
 dnf -y install --enablerepo=crb --setopt=install_weak_deps=False \
-  gcc make bc bison flex dnf-plugins-core rpm-build cpio tar xz curl gawk hostname gzip diffutils findutils
+  gcc make bc bison flex dnf-plugins-core rpm-build cpio tar xz curl gawk hostname gzip diffutils findutils git-core
 
 WORKDIR="$(mktemp -d)"
 cleanup() {
@@ -116,6 +116,11 @@ SRC_DIR="${SRC_DIRS[0]}"
 
 echo "==> Configuring Linux ${VERSION}..."
 pushd "${SRC_DIR}" >/dev/null
+git init -q
+git config user.name "alma-erofz"
+git config user.email "alma-erofz@localhost"
+git add -A
+git commit -q -m "Import Linux ${VERSION}"
 cp -f "${SEED_CONFIG}" .config
 
 ./scripts/config \

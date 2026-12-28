@@ -33,6 +33,7 @@ jobs:
     name: Check upstream AlmaLinux 10 kernel
     runs-on: ubuntu-latest
     outputs:
+      alma_image: ${{ steps.upstream.outputs.alma_image }}
       evr: ${{ steps.upstream.outputs.evr }}
       tag: ${{ steps.upstream.outputs.tag }}
       needs_build: ${{ steps.release.outputs.needs_build }}
@@ -45,9 +46,16 @@ jobs:
         id: upstream
         run: |
           set -euo pipefail
-          evr="$(docker run --rm -v "${PWD}:/work" -w /work almalinux:10 ./scripts/check-upstream.sh)"
+          alma_image="$(awk '/^FROM / {print $2; exit}' Dockerfile)"
+          if [[ -z "${alma_image}" ]]; then
+            echo "error: failed to read base image from Dockerfile" >&2
+            exit 1
+          fi
+          echo "Using AlmaLinux image: ${alma_image}"
+          evr="$(docker run --rm -v "${PWD}:/work" -w /work "${alma_image}" ./scripts/check-upstream.sh)"
           tag="kernel-${evr}"
           echo "Latest upstream kernel EVR: ${evr} (tag: ${tag})"
+          echo "alma_image=${alma_image}" >> "${GITHUB_OUTPUT}"
           echo "evr=${evr}" >> "${GITHUB_OUTPUT}"
           echo "tag=${tag}" >> "${GITHUB_OUTPUT}"
 
@@ -83,15 +91,16 @@ jobs:
       - name: Checkout repository
         uses: actions/checkout@v4
 
-      - name: Build patched SRPM in almalinux:10 container
+      - name: Build patched SRPM in AlmaLinux container
         env:
+          ALMA_IMAGE: ${{ needs.check.outputs.alma_image }}
           EVR: ${{ needs.check.outputs.evr }}
         run: |
           set -euo pipefail
           docker run --rm \
             -v "${PWD}:/work" \
             -w /work \
-            almalinux:10 \
+            "${ALMA_IMAGE}" \
             ./scripts/build-srpm.sh --evr "${EVR}" --out-dir /work/out
 
       - name: Locate built SRPM

@@ -1,4 +1,4 @@
-name: Build Linux LTS Kernel (Copr)
+name: Build Latest Linux LTS Kernel (Copr)
 
 on:
   schedule:

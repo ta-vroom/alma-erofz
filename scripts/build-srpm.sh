@@ -76,7 +76,7 @@ set_kconfig() {
 
   touch "${file}"
   if grep -Eq "^(# ${key} is not set|${key}=.*)$" "${file}"; then
-    sed -i -E "s|^(# ${key} is not set|${key}=.*)$|${key}=${value}|" "${file}"
+    sed -i -E "s/^(# ${key} is not set|${key}=.*)$/${key}=${value}/" "${file}"
   else
     printf '%s=%s\n' "${key}" "${value}" >> "${file}"
   fi
@@ -90,7 +90,7 @@ set_spec_flag() {
 
   if grep -Eq "^%(define|global)[[:space:]]+with_${flag}[[:space:]]" "${spec}"; then
     sed -i -E \
-      "s|^%(define|global)[[:space:]]+with_${flag}[[:space:]].*|%define with_${flag} ${value}|" \
+      "s/^%(define|global)[[:space:]]+with_${flag}[[:space:]].*/%define with_${flag} ${value}/" \
       "${spec}"
     echo "    [patched macro] with_${flag} -> ${value}"
     matched=1
@@ -104,7 +104,7 @@ set_spec_flag() {
       bcond_directive="%bcond_with"
     fi
     sed -i -E \
-      "s|^%bcond_(with|without)[[:space:]]+${flag}([[:space:]]|$)|${bcond_directive} ${flag}\2|" \
+      "s/^%bcond_(with|without)[[:space:]]+${flag}([[:space:]]|$)/${bcond_directive} ${flag}\2/" \
       "${spec}"
     echo "    [patched bcond] ${flag} -> ${bcond_directive} ${flag}"
     matched=1
@@ -187,7 +187,7 @@ grep -qx 'CONFIG_EROFS_FS_ZIP=y' "${RHEL_CFG}" || {
 
 echo "==> Patching SPECS/kernel.spec..."
 if grep -Eq '^%(define|global)[[:space:]]+buildid[[:space:]]' "${SPEC}"; then
-  sed -i -E 's|^%(define|global)[[:space:]]+buildid[[:space:]].*|%define buildid .erofz|' "${SPEC}"
+  sed -i -E 's/^%(define|global)[[:space:]]+buildid[[:space:]].*/%define buildid .erofz/' "${SPEC}"
   echo "    [patched macro] buildid -> .erofz"
 else
   sed -i '1i %define buildid .erofz' "${SPEC}"

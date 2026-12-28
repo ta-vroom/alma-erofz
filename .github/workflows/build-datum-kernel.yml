@@ -1,15 +1,20 @@
-name: Build AlmaLinux 10 EROFS-ZSTD Kernel
+name: Build Linux LTS Kernel (Copr)
 
 on:
   schedule:
-    - cron: "0 6 * * *"
+    - cron: "0 7 * * *"
   workflow_dispatch:
     inputs:
       force:
-        description: "Rebuild even if kernel-<evr> release already exists"
+        description: "Rebuild even if kernel-lts-<version> release already exists"
         required: false
         type: boolean
         default: false
+      version:
+        description: "Optional specific LTS version (leave blank for latest from kernel.org)"
+        required: false
+        type: string
+        default: ""
       skip_copr:
         description: "Build SRPM and upload artifact only (skip Copr and GitHub Release)"
         required: false
@@ -22,7 +27,7 @@ on:
         default: false
 
 concurrency:
-  group: build-kernel
+  group: build-kernel-lts
   cancel-in-progress: false
 
 permissions:
@@ -30,33 +35,44 @@ permissions:
 
 jobs:
   check:
-    name: Check upstream AlmaLinux 10 kernel
+    name: Check upstream Linux LTS kernel
     runs-on: ubuntu-latest
     outputs:
-      alma_image: ${{ steps.upstream.outputs.alma_image }}
-      evr: ${{ steps.upstream.outputs.evr }}
+      version: ${{ steps.upstream.outputs.version }}
+      source_url: ${{ steps.upstream.outputs.source_url }}
       tag: ${{ steps.upstream.outputs.tag }}
       needs_build: ${{ steps.release.outputs.needs_build }}
 
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v7
+        uses: actions/checkout@v4
 
-      - name: Query latest AlmaLinux 10 kernel EVR
+      - name: Query latest Linux LTS version
         id: upstream
+        env:
+          INPUT_VERSION: ${{ inputs.version }}
         run: |
           set -euo pipefail
-          alma_image="$(awk '/^FROM / {print $2; exit}' Dockerfile)"
-          if [[ -z "${alma_image}" ]]; then
-            echo "error: failed to read base image from Dockerfile" >&2
+          args=()
+          if [[ -n "${INPUT_VERSION}" ]]; then
+            args=(--version "${INPUT_VERSION}")
+          fi
+
+          out="$(./scripts/check-upstream-lts.sh "${args[@]}")"
+          version="$(printf '%s\n' "${out}" | awk -F= '$1=="version" {print substr($0, 9)}')"
+          source_url="$(printf '%s\n' "${out}" | awk -F= '$1=="source_url" {print substr($0, 12)}')"
+
+          if [[ -z "${version}" || -z "${source_url}" ]]; then
+            echo "error: failed to parse version/source_url from check-upstream-lts.sh" >&2
+            printf '%s\n' "${out}" >&2
             exit 1
           fi
-          echo "Using AlmaLinux image: ${alma_image}"
-          evr="$(docker run --rm -v "${PWD}:/work" -w /work "${alma_image}" ./scripts/check-upstream.sh)"
-          tag="kernel-${evr}"
-          echo "Latest upstream kernel EVR: ${evr} (tag: ${tag})"
-          echo "alma_image=${alma_image}" >> "${GITHUB_OUTPUT}"
-          echo "evr=${evr}" >> "${GITHUB_OUTPUT}"
+
+          tag="kernel-lts-${version}"
+          echo "Target Linux LTS version: ${version} (tag: ${tag})"
+          echo "Source URL: ${source_url}"
+          echo "version=${version}" >> "${GITHUB_OUTPUT}"
+          echo "source_url=${source_url}" >> "${GITHUB_OUTPUT}"
           echo "tag=${tag}" >> "${GITHUB_OUTPUT}"
 
       - name: Check if GitHub Release already exists
@@ -82,26 +98,30 @@ jobs:
           fi
 
   build:
-    name: Build patched SRPM and trigger Copr
+    name: Build Linux LTS SRPM and trigger Copr
     needs: check
     if: needs.check.outputs.needs_build == 'true'
     runs-on: ubuntu-latest
 
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v7
+        uses: actions/checkout@v4
 
-      - name: Build patched SRPM in AlmaLinux container
+      - name: Build patched LTS SRPM in AlmaLinux 10 x86_64_v2 container
         env:
-          ALMA_IMAGE: ${{ needs.check.outputs.alma_image }}
-          EVR: ${{ needs.check.outputs.evr }}
+          VERSION: ${{ needs.check.outputs.version }}
+          SOURCE_URL: ${{ needs.check.outputs.source_url }}
         run: |
           set -euo pipefail
           docker run --rm \
+            --platform=linux/amd64/v2 \
             -v "${PWD}:/work" \
             -w /work \
-            "${ALMA_IMAGE}" \
-            ./scripts/build-srpm.sh --evr "${EVR}" --out-dir /work/out
+            docker.io/almalinux/10-base:latest \
+            ./scripts/build-datum-srpm.sh \
+              --version "${VERSION}" \
+              --url "${SOURCE_URL}" \
+              --out-dir /work/out
 
       - name: Locate built SRPM
         run: |
@@ -119,7 +139,7 @@ jobs:
           echo "Found SRPM: ${srpm_path}"
 
       - name: Upload patched SRPM artifact
-        uses: actions/upload-artifact@v7
+        uses: actions/upload-artifact@v4
         with:
           name: ${{ env.SRPM_NAME }}
           path: out/*.src.rpm
@@ -130,8 +150,8 @@ jobs:
         if: ${{ !inputs.skip_copr }}
         env:
           COPR_CONFIG_SECRET: ${{ secrets.COPR_CONFIG }}
-          COPR_PROJECT: ${{ vars.COPR_PROJECT || 'alma-erofz' }}
-          COPR_CHROOTS: ${{ vars.COPR_CHROOTS }}
+          COPR_PROJECT: ${{ vars.COPR_LTS_PROJECT || 'alma-erofz-lts' }}
+          COPR_CHROOTS: ${{ vars.COPR_LTS_CHROOTS }}
           WAIT_FOR_COPR: ${{ inputs.wait_for_copr || false }}
         run: |
           set -euo pipefail
@@ -178,7 +198,7 @@ jobs:
         if: ${{ !inputs.skip_copr }}
         env:
           GH_TOKEN: ${{ github.token }}
-          EVR: ${{ needs.check.outputs.evr }}
+          VERSION: ${{ needs.check.outputs.version }}
           TAG: ${{ needs.check.outputs.tag }}
         run: |
           set -euo pipefail
@@ -190,12 +210,13 @@ jobs:
           notes_file="$(mktemp)"
           trap 'rm -f "${notes_file}"' EXIT
           cat > "${notes_file}" <<EOF
-          Patched AlmaLinux 10 kernel SRPM with EROFS ZSTD compression enabled (\`CONFIG_EROFS_FS_ZIP_ZSTD=y\`).
+          Patched Linux ${VERSION} LTS kernel SRPM seeded from AlmaLinux 10's \`x86_64_v2\` config with EROFS ZSTD compression enabled (\`CONFIG_EROFS_FS_ZIP_ZSTD=y\`).
 
-          - **Upstream EVR:** \`${EVR}\`
+          - **Upstream version:** \`${VERSION}\`
           - **SRPM:** \`${SRPM_NAME}\`
-          - **Build ID:** \`.erofz\`
+          - **Local version:** \`-erofz\`
           - **Config:** \`CONFIG_EROFS_FS_ZIP_ZSTD=y\` (and \`CONFIG_EROFS_FS_ZIP=y\`)
+          - **Compatibility:** \`x86_64_v2\` (\`CONFIG_GENERIC_CPU\` + \`HOSTCFLAGS="-march=x86-64-v2"\`)
           - **Copr build:** ${copr_line}
           EOF
 
@@ -204,6 +225,6 @@ jobs:
             gh release edit "${TAG}" --notes-file "${notes_file}"
           else
             gh release create "${TAG}" "${SRPM_PATH}" \
-              --title "AlmaLinux 10 Kernel ${EVR} (.erofz)" \
+              --title "Linux ${VERSION} LTS Kernel (-erofz)" \
               --notes-file "${notes_file}"
           fi

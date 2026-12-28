@@ -68,7 +68,7 @@ fi
 
 echo "==> Installing minimal SRPM build tools..."
 dnf -y install --enablerepo=crb --setopt=install_weak_deps=False \
-  gcc make bc bison flex dnf-plugins-core rpm-build cpio tar xz curl gawk
+  gcc make bc bison flex dnf-plugins-core rpm-build cpio tar xz curl gawk hostname gzip diffutils findutils
 
 WORKDIR="$(mktemp -d)"
 cleanup() {

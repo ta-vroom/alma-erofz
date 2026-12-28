@@ -72,7 +72,7 @@ dnf -y install --enablerepo=crb --setopt=install_weak_deps=False \
 
 WORKDIR="$(mktemp -d)"
 cleanup() {
-  rm -rf "${WORKDIR}"
+  rm -rf "${WORKDIR}" || true
 }
 trap cleanup EXIT
 
@@ -117,6 +117,8 @@ SRC_DIR="${SRC_DIRS[0]}"
 echo "==> Configuring Linux ${VERSION}..."
 pushd "${SRC_DIR}" >/dev/null
 git init -q
+git config gc.auto 0
+git config maintenance.auto false
 git config user.name "alma-erofz"
 git config user.email "alma-erofz@localhost"
 git add -A

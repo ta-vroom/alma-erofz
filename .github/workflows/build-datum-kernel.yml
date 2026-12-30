@@ -105,7 +105,7 @@ jobs:
 
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
 
       - name: Build patched LTS SRPM in AlmaLinux 10 x86_64_v2 container
         env:
